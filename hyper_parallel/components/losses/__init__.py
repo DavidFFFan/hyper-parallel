@@ -18,13 +18,21 @@ from hyper_parallel.components.losses.aux_loss import (
     aux_loss_auto_scale,
     aux_loss_scale_context,
     bind_aux_loss_scale,
+    global_load_balancing_loss,
+    load_balancing_loss,
+    sequence_load_balancing_loss,
     set_aux_loss_scale,
 )
-from hyper_parallel.components.losses.chunked_cross_entropy import (
-    ChunkedCausalLMLoss,
-    ChunkedCausalLMOutput,
-    chunked_cross_entropy,
-)
+try:
+    from hyper_parallel.components.losses.chunked_cross_entropy import (
+        ChunkedCausalLMLoss,
+        ChunkedCausalLMOutput,
+        chunked_cross_entropy,
+    )
+except ImportError:
+    ChunkedCausalLMLoss = None  # type: ignore[assignment,misc]
+    ChunkedCausalLMOutput = None  # type: ignore[assignment,misc]
+    chunked_cross_entropy = None  # type: ignore[assignment]
 from hyper_parallel.components.losses.dispatcher import calculate_loss
 from hyper_parallel.components.losses.masked_ce import MaskedCrossEntropy
 from hyper_parallel.components.losses.model_output import ModelOutputLoss
@@ -49,5 +57,8 @@ __all__ = [
     "chunked_cross_entropy",
     "calculate_mtp_loss",
     "compute_mtp_loss",
+    "global_load_balancing_loss",
+    "load_balancing_loss",
+    "sequence_load_balancing_loss",
     "set_aux_loss_scale",
 ]

@@ -21,11 +21,17 @@ from math import isfinite, prod, sqrt
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 
 from hyper_parallel.components.checkpoint.weight_conversion import ConversionOps, WeightConverter, WeightRenaming
-from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale, sequence_load_balancing_loss
+from hyper_parallel.components.losses.aux_loss import (
+    aux_loss_auto_scale,
+    global_load_balancing_loss,
+    load_balancing_loss,
+    sequence_load_balancing_loss,
+)
 from hyper_parallel.components.modules.module_family import (
     ModuleFamily, SelectorSpec, VariantRule, build_family, register_module_family,
 )
@@ -40,6 +46,9 @@ from hyper_parallel.models.materialization import register_rebuildable_buffer
 from hyper_parallel.models.replacement import module_replacement
 
 
+VALID_LOAD_BALANCING_TYPES = ("none", "aux_loss", "seq_aux_loss", "global_aux_loss")
+
+
 def _setting(sources: tuple, names: tuple[str, ...], default: Any) -> Any:
     for source in sources:
         for name in names:
@@ -47,6 +56,23 @@ def _setting(sources: tuple, names: tuple[str, ...], default: Any) -> Any:
             if value is not None:
                 return value
     return default
+
+
+def _is_autograd_backward() -> bool:
+    """Return whether execution is currently inside an autograd backward/recompute pass."""
+    get_task_id = getattr(torch._C, "_current_graph_task_id", None)  # pylint: disable=protected-access
+    return callable(get_task_id) and get_task_id() >= 0
+
+
+def _reduce_aux_metric(loss: torch.Tensor, groups: tuple[Any, ...]) -> torch.Tensor:
+    """Reduce a local linear auxiliary-loss share into an on-device global metric."""
+    metric = loss.detach()
+    if not groups:
+        return metric
+    metric = metric.clone()
+    for group in groups:
+        dist.all_reduce(metric, group=group)
+    return metric
 
 
 class _InitialRouterBias(ConversionOps):
@@ -111,8 +137,9 @@ def routing_scores(logits: torch.Tensor, scoring_func: str) -> torch.Tensor:
 
 def select_topk_scores(scores: torch.Tensor, *, top_k: int, correction_bias: torch.Tensor | None = None,
                        routed_scaling_factor: float = 1.0, normalize_topk: bool = True,
-                       sorted_indices: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
-    """Select with correction bias, then gather unbiased weights and optionally normalize.
+                       sorted_indices: bool = False, num_groups: int = 1,
+                       group_topk: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select with optional group masking and correction bias, then gather unbiased weights.
 
     Args:
         scores: Floating unbiased expert scores [tokens, experts].
@@ -121,23 +148,40 @@ def select_topk_scores(scores: torch.Tensor, *, top_k: int, correction_bias: tor
         routed_scaling_factor: Multiplier applied to selected weights.
         normalize_topk: Normalize selected weights to sum to one before scaling.
         sorted_indices: Sort selected experts by selection score.
+        num_groups: Number of expert groups for DeepSeek-V3 group-limited routing.
+        group_topk: Number of highest-scoring groups kept per token.
     """
     if scores.ndim != 2 or not scores.is_floating_point():
         raise ValueError("scores must be a floating [tokens, experts] tensor")
-    if isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= scores.shape[-1]:
+    num_experts = scores.shape[-1]
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= num_experts:
         raise ValueError("top_k must be an integer in [1, num_experts]")
     if (isinstance(routed_scaling_factor, bool) or not isinstance(routed_scaling_factor, (int, float))
             or not isfinite(routed_scaling_factor)):
         raise ValueError("routed_scaling_factor must be finite")
     if not all((isinstance(normalize_topk, bool), isinstance(sorted_indices, bool))):
         raise TypeError("normalize_topk and sorted_indices must be bool")
+    if any(isinstance(v, bool) or not isinstance(v, int) or v < 1 for v in (num_groups, group_topk)):
+        raise ValueError("num_groups and group_topk must be positive integers")
+    if (num_experts % num_groups or group_topk > num_groups
+            or top_k > group_topk * (num_experts // num_groups)):
+        raise ValueError("router groups do not cover the requested top_k experts")
+    if num_groups > group_topk and num_experts // num_groups < 2:
+        raise ValueError("group-limited top-2 scoring requires at least two experts per group")
     selection = scores
     if correction_bias is not None:
         if (correction_bias.device != scores.device or not correction_bias.is_floating_point()
                 or tuple(correction_bias.shape) not in (
-                    (scores.shape[-1],), (1, scores.shape[-1]), tuple(scores.shape))):
+                    (num_experts,), (1, num_experts), tuple(scores.shape))):
             raise ValueError("correction_bias must share the device and broadcast as [experts] or [tokens, experts]")
         selection = scores + correction_bias.float()
+    if num_groups > group_topk:
+        experts_per_group = num_experts // num_groups
+        group_scores = selection.view(-1, num_groups, experts_per_group).topk(2, dim=-1).values.sum(dim=-1)
+        selected_groups = group_scores.topk(group_topk, dim=-1, sorted=False).indices
+        group_mask = torch.zeros_like(group_scores).scatter_(1, selected_groups, 1)
+        score_mask = group_mask.unsqueeze(-1).expand(-1, -1, experts_per_group).reshape_as(selection)
+        selection = selection.masked_fill(~score_mask.bool(), float("-inf"))
     indices = selection.topk(top_k, dim=-1, sorted=sorted_indices).indices
     weights = scores.gather(1, indices)
     if normalize_topk:
@@ -252,6 +296,20 @@ class GateModule(nn.Module):
         if (isinstance(self.initializer_range, bool) or not isinstance(self.initializer_range, (int, float))
                 or not isfinite(self.initializer_range) or self.initializer_range < 0):
             raise ValueError("initializer_range must be finite and nonnegative")
+        num_groups = _setting((source,), ("moe_router_num_groups", "n_group", "num_expert_group", "num_groups"), 1)
+        group_topk = _setting(
+            (source,), ("moe_router_group_topk", "topk_group", "groups_selected", "group_topk"),
+            1 if num_groups == 1 else None,
+        )
+        if any(isinstance(v, bool) or not isinstance(v, int) or v < 1 for v in (num_groups, group_topk)):
+            raise ValueError("num_groups and group_topk must be positive integers")
+        if (self.num_experts % num_groups or group_topk > num_groups
+                or self.top_k > group_topk * (self.num_experts // num_groups)):
+            raise ValueError("router groups do not cover the requested top_k experts")
+        if num_groups > group_topk and self.num_experts // num_groups < 2:
+            raise ValueError("group-limited top-2 scoring requires at least two experts per group")
+        self.num_groups = num_groups
+        self.group_topk = group_topk
 
     @classmethod
     def _validate_source(cls, module: nn.Module) -> None:
@@ -262,10 +320,11 @@ class GateModule(nn.Module):
                     "routed_scaling_factor", "initializer_range")
         parameters = set(dict(module.named_parameters()))
         buffers = set(dict(module.named_buffers()))
+        allowed_buffers = {"tokens_per_expert", "global_tokens_per_expert", "ga_steps"}
         if (not all(hasattr(module, name) for name in required)
                 or not {"weight", "bias"}.issubset(parameters)
                 or parameters - {"weight", "bias", "bias_vl"}
-                or buffers - {"tokens_per_expert"} or any(module.children())):
+                or buffers - allowed_buffers or any(module.children())):
             raise TypeError("model routers must expose compatible routing settings, weight/bias and optional bias_vl")
 
     def reset_parameters(self) -> None:
@@ -289,7 +348,8 @@ class GateModule(nn.Module):
                 correction_bias: torch.Tensor | None = None, token_mask: torch.Tensor | None = None,
                 sequence_partition_groups: tuple | None = None,
                 sequence_ids: torch.Tensor | None = None, num_sequences: int | None = None,
-                *, image_mask: torch.Tensor | None = None) -> tuple[torch.Tensor, ...]:
+                *, image_mask: torch.Tensor | None = None,
+                global_partition_groups: tuple | None = None) -> tuple[torch.Tensor, ...]:
         """Return logits [T,E], learned weights [T,K] and actual dispatch IDs [T,K].
 
         Args:
@@ -300,6 +360,7 @@ class GateModule(nn.Module):
             sequence_partition_groups: Override existing token-partition groups for aux-loss.
             sequence_ids: Int64 logical sample IDs for packed/partitioned sequences.
             num_sequences: Number of logical samples when sequence_ids is provided.
+            global_partition_groups: Override global DP/CP/TP groups for global_aux_loss.
         """
         if hidden_states.ndim < 2 or hidden_states.shape[-1] != self.hidden_size:
             raise ValueError("hidden_states must end in hidden_size and include a token dimension")
@@ -321,10 +382,12 @@ class GateModule(nn.Module):
         weights, indices = select_topk_scores(
             scores, top_k=self.top_k, correction_bias=correction_bias,
             routed_scaling_factor=self.routed_scaling_factor,
-            normalize_topk=self.normalize_topk, sorted_indices=self.sorted_indices)
+            normalize_topk=self.normalize_topk, sorted_indices=self.sorted_indices,
+            num_groups=self.num_groups, group_topk=self.group_topk)
         weights, indices = self._finish_routing(
             hidden_states, logits, weights, indices, token_mask, sequence_ids,
             num_sequences, sequence_partition_groups, scores=scores, image_mask=image_mask,
+            global_partition_groups=global_partition_groups,
         )
         return logits, weights, indices
 
@@ -332,17 +395,23 @@ class GateModule(nn.Module):
                         indices: torch.Tensor, token_mask: torch.Tensor | None,
                         sequence_ids: torch.Tensor | None, num_sequences: int | None,
                         sequence_partition_groups: tuple | None, *, scores: torch.Tensor | None = None,
-                        image_mask: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+                        image_mask: torch.Tensor | None = None,
+                        global_partition_groups: tuple | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply training to the final expert IDs and their learned weights."""
         if self.fix_router:
             indices = balanced_expert_indices(indices, self.num_experts, self.router_ep_size)
         if scores is None:
-            scores = routing_scores(logits, self.scoring_func) if self.training and self.aux_loss_coeff else logits
+            scores = routing_scores(logits, self.scoring_func) if self.training and self.aux_loss_enabled else logits
         weights = self._apply_router_training(
             hidden, scores, weights, indices, token_mask, sequence_ids, num_sequences, sequence_partition_groups,
-            image_mask=image_mask,
+            image_mask=image_mask, global_groups=global_partition_groups,
         )
         return weights, indices
+
+    @property
+    def aux_loss_enabled(self) -> bool:
+        """Whether auxiliary load-balancing loss is active."""
+        return self.load_balancing_type != "none" and self.aux_loss_coeff > 0.0
 
     def _init_router_training(self, source: Any, context: Mapping[str, Any] | None,
                               weight: nn.Parameter, module: nn.Module | None = None) -> None:
@@ -353,6 +422,15 @@ class GateModule(nn.Module):
         )
         if not isinstance(self.fix_router, bool):
             raise ValueError("moe_router_force_load_balancing must be bool")
+        load_balancing_type = _setting(
+            sources, ("moe_router_load_balancing_type", "load_balancing_type", "aux_loss_type"), "seq_aux_loss",
+        )
+        if not isinstance(load_balancing_type, str) or load_balancing_type not in VALID_LOAD_BALANCING_TYPES:
+            raise ValueError(
+                f"moe_router_load_balancing_type must be one of {VALID_LOAD_BALANCING_TYPES}, "
+                f"got {load_balancing_type!r}"
+            )
+        self.load_balancing_type = load_balancing_type
         for name, aliases in (
                 ("aux_loss_coeff", (
                     "moe_aux_loss_coeff", "aux_loss_coeff", "router_aux_loss_coeff",
@@ -364,12 +442,24 @@ class GateModule(nn.Module):
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value < 0:
                 raise ValueError(f"{aliases[0]} must be finite and nonnegative")
             setattr(self, name, float(value))
-        self.enable_expert_bias = self.expert_bias_update_rate > 0
+        explicit_enable_bias = _setting(
+            sources, ("moe_router_enable_expert_bias", "enable_expert_bias"), None,
+        )
+        if explicit_enable_bias is not None:
+            if not isinstance(explicit_enable_bias, bool):
+                raise ValueError("moe_router_enable_expert_bias must be bool")
+            self.enable_expert_bias = explicit_enable_bias
+        else:
+            self.enable_expert_bias = self.expert_bias_update_rate > 0
+        self.frozen_expert_bias = False
         self.last_aux_loss = None
         self.router_ep_size = 1
         self.router_tp_mesh = None
+        self.dp_groups = ()
         self.sequence_partition_groups = ()
+        self.global_partition_groups = ()
         self.expert_bias_update_groups = None
+        self._init_global_aux_buffers(weight, module)
         counts = getattr(module, "tokens_per_expert", None)
         if module is not None and counts is None and not self.enable_expert_bias:
             # A source without bias balancing has no registered counter to preserve.
@@ -387,6 +477,29 @@ class GateModule(nn.Module):
         ))
         if self.enable_expert_bias:
             self._register_correction_state(module, weight)
+
+    def _init_global_aux_buffers(self, weight: nn.Parameter, module: nn.Module | None) -> None:
+        """Install non-persistent step accumulators when global_aux_loss is selected."""
+        if self.load_balancing_type != "global_aux_loss":
+            self.global_tokens_per_expert = None
+            self.ga_steps = None
+            return
+        global_counts = getattr(module, "global_tokens_per_expert", None)
+        if global_counts is None:
+            global_counts = torch.zeros(self.num_experts, dtype=torch.int64, device=weight.device)
+        ga_steps = getattr(module, "ga_steps", None)
+        if ga_steps is None:
+            ga_steps = torch.zeros((), dtype=torch.int64, device=weight.device)
+        self.register_buffer("global_tokens_per_expert", global_counts, persistent=False)
+        register_rebuildable_buffer(
+            self, "global_tokens_per_expert",
+            value=torch.zeros(self.num_experts, dtype=torch.int64, device="cpu"),
+        )
+        self.register_buffer("ga_steps", ga_steps, persistent=False)
+        register_rebuildable_buffer(
+            self, "ga_steps", value=torch.zeros((), dtype=torch.int64, device="cpu"),
+        )
+        self._global_aux_snapshot: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
     def _register_correction_state(self, module: nn.Module | None, weight: nn.Parameter) -> None:
         """Create or adopt the expert bias used for auxiliary-loss-free balancing."""
@@ -449,7 +562,9 @@ class GateModule(nn.Module):
             raise ValueError("router expert count must be divisible by the physical EP owner count")
         self.router_ep_size = owners
         self.router_tp_mesh = tp_mesh
+        self.dp_groups = dp_groups
         self.sequence_partition_groups = sequence_groups
+        self.global_partition_groups = dp_groups + sequence_groups
         self.expert_bias_update_groups = dp_groups + sequence_groups
 
     def _metadata(self, hidden: torch.Tensor, token_mask: torch.Tensor | None,
@@ -457,25 +572,64 @@ class GateModule(nn.Module):
         return tuple(local_router_metadata(value, hidden, self.router_tp_mesh)
                      for value in (token_mask, sequence_ids))
 
+    def _resolve_global_groups(
+            self,
+            sequence_groups: tuple | None,
+            global_groups: tuple | None,
+    ) -> tuple[Any, ...]:
+        """Resolve global batch reduction groups (DP + CP/TP) for global_aux_loss."""
+        if global_groups is not None:
+            return global_groups
+        if sequence_groups is not None:
+            return self.dp_groups + sequence_groups
+        if self.global_partition_groups:
+            return self.global_partition_groups
+        return self.dp_groups + self.sequence_partition_groups
+
     def _apply_router_training(self, hidden: torch.Tensor, scores: torch.Tensor, weights: torch.Tensor,
                                indices: torch.Tensor, token_mask: torch.Tensor | None,
                                sequence_ids: torch.Tensor | None,
                                num_sequences: int | None, groups: tuple | None, *,
-                               image_mask: torch.Tensor | None = None) -> torch.Tensor:
+                               image_mask: torch.Tensor | None = None,
+                               global_groups: tuple | None = None) -> torch.Tensor:
         """Attach auxiliary gradients and count the routes consumed by backward."""
         if token_mask is not None and (token_mask.shape != hidden.shape[:-1] or token_mask.dtype != torch.bool
                                        or token_mask.device != hidden.device):
             raise ValueError("token_mask must be boolean and match local token shape and device")
         valid = None if token_mask is None else token_mask.reshape(-1)
         self.last_aux_loss = None
-        if self.training and self.aux_loss_coeff:
+        if self.training and self.aux_loss_enabled:
             auxiliary_indices = indices if self.fix_router else scores.topk(self.top_k, dim=-1, sorted=False).indices
-            auxiliary = self._sequence_auxiliary(
-                hidden, scores, auxiliary_indices, valid, sequence_ids, num_sequences, groups,
-            )
-            self.last_aux_loss = auxiliary.detach()
-            weights = aux_loss_auto_scale(weights, auxiliary * self.aux_loss_coeff)
-        if self.training and self.enable_expert_bias:
+            if self.load_balancing_type == "aux_loss":
+                local_groups = self.sequence_partition_groups if groups is None else groups
+                partial = load_balancing_loss(
+                    scores, auxiliary_indices, valid, local_groups,
+                    return_local_partial=bool(local_groups),
+                )
+                self.last_aux_loss = _reduce_aux_metric(partial, local_groups)
+                weights = aux_loss_auto_scale(
+                    weights, partial * self.aux_loss_coeff, scale_reduce_groups=local_groups,
+                )
+            elif self.load_balancing_type == "seq_aux_loss":
+                local_groups = self.sequence_partition_groups if groups is None else groups
+                partial = self._sequence_auxiliary(
+                    hidden, scores, auxiliary_indices, valid, sequence_ids, num_sequences, local_groups,
+                    return_local_partial=bool(local_groups),
+                )
+                self.last_aux_loss = _reduce_aux_metric(partial, local_groups)
+                weights = aux_loss_auto_scale(
+                    weights, partial * self.aux_loss_coeff, scale_reduce_groups=local_groups,
+                )
+            elif self.load_balancing_type == "global_aux_loss":
+                resolved_global_groups = self._resolve_global_groups(groups, global_groups)
+                partial, metric = self._global_auxiliary(
+                    scores, auxiliary_indices, valid, resolved_global_groups,
+                )
+                self.last_aux_loss = metric
+                weights = aux_loss_auto_scale(
+                    weights, partial * self.aux_loss_coeff, scale_reduce_groups=resolved_global_groups,
+                )
+        if self.training and self.enable_expert_bias and not self.frozen_expert_bias:
             counts = self.tokens_per_expert
             if counts.ndim == 2:
                 if image_mask is not None:
@@ -486,7 +640,8 @@ class GateModule(nn.Module):
 
     def _sequence_auxiliary(self, hidden: torch.Tensor, scores: torch.Tensor, indices: torch.Tensor,
                             valid: torch.Tensor | None, sequence_ids: torch.Tensor | None,
-                            num_sequences: int | None, groups: tuple | None) -> torch.Tensor:
+                            num_sequences: int | None, groups: tuple | None, *,
+                            return_local_partial: bool = False) -> torch.Tensor:
         """Resolve token ownership and evaluate sequence load balancing."""
         if sequence_ids is None:
             num_sequences = prod(hidden.shape[:-2])
@@ -498,7 +653,72 @@ class GateModule(nn.Module):
         return sequence_load_balancing_loss(
             scores, indices, sequence_ids.reshape(-1), num_sequences, valid,
             self.sequence_partition_groups if groups is None else groups,
+            return_local_partial=return_local_partial,
         )
+
+    def _global_auxiliary(
+            self,
+            scores: torch.Tensor,
+            indices: torch.Tensor,
+            valid: torch.Tensor | None,
+            global_groups: tuple[Any, ...],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Accumulate global-batch expert counts and compute Qwen3 global_aux_loss."""
+        grad_enabled = torch.is_grad_enabled()
+        in_backward = _is_autograd_backward()
+        if grad_enabled and in_backward and self._global_aux_snapshot is not None:
+            avg_counts, total_tokens, metric = self._global_aux_snapshot
+            partial = global_load_balancing_loss(
+                scores, avg_counts, total_tokens, valid, global_groups,
+                return_local_partial=bool(global_groups),
+            )
+            return partial, metric
+        num_tokens = scores.shape[0]
+        valid_int = (
+            indices.new_ones(num_tokens, dtype=torch.int64)
+            if valid is None
+            else valid.to(dtype=torch.int64)
+        )
+        counts = indices.new_zeros(self.num_experts, dtype=torch.int64).scatter_add(
+            0, indices.to(torch.int64).reshape(-1),
+            valid_int.unsqueeze(-1).expand(-1, self.top_k).reshape(-1),
+        )
+        for group in global_groups:
+            dist.all_reduce(counts, group=group)
+        total_tokens = counts.sum().to(torch.float32) / self.top_k
+        if grad_enabled:
+            with torch.no_grad():
+                self.global_tokens_per_expert.add_(counts)
+                self.ga_steps.add_(1)
+                avg_counts = self.global_tokens_per_expert.to(torch.float32) / self.ga_steps.to(torch.float32)
+        else:
+            self._global_aux_snapshot = None
+            with torch.no_grad():
+                avg_counts = (
+                    (self.global_tokens_per_expert + counts).to(torch.float32)
+                    / (self.ga_steps + 1).to(torch.float32)
+                )
+        partial = global_load_balancing_loss(
+            scores, avg_counts, total_tokens, valid, global_groups,
+            return_local_partial=bool(global_groups),
+        )
+        metric = _reduce_aux_metric(partial, global_groups)
+        if grad_enabled:
+            self._global_aux_snapshot = (
+                avg_counts.detach().clone(),
+                total_tokens.detach().clone(),
+                metric.detach().clone(),
+            )
+        return partial, metric
+
+    @torch.no_grad()
+    def reset_global_aux_loss_tracker(self) -> None:
+        """Reset step-level global auxiliary-loss accumulators."""
+        if self.global_tokens_per_expert is not None:
+            self.global_tokens_per_expert.zero_()
+        if self.ga_steps is not None:
+            self.ga_steps.zero_()
+        self._global_aux_snapshot = None
 
     @torch.no_grad()
     def update_expert_bias(self, lr: float | None = None, num_recomputations: int = 1) -> None:
@@ -513,7 +733,7 @@ class GateModule(nn.Module):
         if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not isfinite(rate) or rate < 0:
             raise ValueError("lr must be finite and nonnegative")
         rate = float(rate)
-        if self.enable_expert_bias:
+        if self.enable_expert_bias and not self.frozen_expert_bias and rate > 0.0:
             counts: torch.Tensor = self.tokens_per_expert
             update_router_bias(self.bias, counts.select(0, 0) if counts.ndim == 2 else counts, rate)
             if counts.ndim == 2 and getattr(self, "bias_vl", None) is not None:
@@ -575,7 +795,8 @@ class MegaGateModule(GateModule):
     def forward(self, hidden_states: torch.Tensor,  # pylint: disable=arguments-renamed,arguments-differ
                 image_mask: torch.Tensor | None = None, token_mask: torch.Tensor | None = None,
                 sequence_partition_groups: tuple | None = None,
-                sequence_ids: torch.Tensor | None = None, num_sequences: int | None = None) -> tuple[torch.Tensor, ...]:
+                sequence_ids: torch.Tensor | None = None, num_sequences: int | None = None,
+                *, global_partition_groups: tuple | None = None) -> tuple[torch.Tensor, ...]:
         """Use shared Gate math or the native sqrt-softplus NPU route.
 
         Args:
@@ -585,6 +806,7 @@ class MegaGateModule(GateModule):
             sequence_partition_groups: Override token-partition groups for aux-loss.
             sequence_ids: Int64 local logical sample IDs.
             num_sequences: Logical sample count when sequence_ids is provided.
+            global_partition_groups: Override global DP/CP/TP groups for global_aux_loss.
         """
         if hidden_states.ndim < 2 or hidden_states.shape[-1] != self.hidden_size:
             raise ValueError("hidden_states must end in hidden_size and include a token dimension")
@@ -596,16 +818,19 @@ class MegaGateModule(GateModule):
             if (image_mask.shape != hidden_states.shape[:-1] or image_mask.dtype != torch.bool
                     or image_mask.device != hidden_states.device):
                 raise ValueError("image_mask must be BOOL [batch, sequence] on the hidden_states device")
-        if self.scoring_func != "sqrtsoftplus" or hidden_states.device.type != "npu" or hidden_states.numel() == 0:
+        if (self.scoring_func != "sqrtsoftplus" or hidden_states.device.type != "npu"
+                or hidden_states.numel() == 0 or self.num_groups > self.group_topk):
             return self._torch_forward(hidden_states, image_mask, token_mask=token_mask,
                                        sequence_ids=sequence_ids, num_sequences=num_sequences,
-                                       sequence_partition_groups=sequence_partition_groups)
+                                       sequence_partition_groups=sequence_partition_groups,
+                                       global_partition_groups=global_partition_groups)
         if image_mask is not None and not image_mask.is_contiguous():
             raise ValueError("image_mask must be contiguous for native MegaGate")
         logits, weights, indices = self._native_forward(hidden_states, image_mask)
         weights, indices = self._finish_routing(
             hidden_states, logits, weights, indices, token_mask, sequence_ids,
             num_sequences, sequence_partition_groups, image_mask=image_mask,
+            global_partition_groups=global_partition_groups,
         )
         return logits, weights, indices
 
@@ -799,5 +1024,5 @@ register_module_family(
 
 __all__ = [
     "Gate", "GateModule", "MegaGateModule", "ScoreCorrectedTopKRouter", "ScoreCorrectedTopKRouterModule",
-    "balanced_expert_indices", "routing_scores", "select_topk_scores",
+    "VALID_LOAD_BALANCING_TYPES", "balanced_expert_indices", "routing_scores", "select_topk_scores",
 ]

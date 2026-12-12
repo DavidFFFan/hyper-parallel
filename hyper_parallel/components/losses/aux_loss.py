@@ -20,6 +20,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+import threading
 from typing import Any
 
 import torch
@@ -30,6 +31,73 @@ from hyper_parallel.core.dtensor.dtensor import DTensor, SkipDTensorDispatch
 from hyper_parallel.core.utils.communication import differentiable_all_reduce
 
 
+def _prepare_aux_inputs(
+        scores: torch.Tensor,
+        selected_experts: torch.Tensor,
+        token_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
+    """Validate and normalize common inputs for per-layer MoE load-balancing losses."""
+    if scores.ndim != 2 or selected_experts.ndim != 2 or scores.shape[0] != selected_experts.shape[0]:
+        raise ValueError("scores and selected_experts must have shapes [T, E] and [T, K]")
+    num_tokens, num_experts = scores.shape
+    top_k = selected_experts.shape[1]
+    if not 0 < top_k <= num_experts:
+        raise ValueError("top_k must be positive and no greater than num_experts")
+    if token_mask is not None and (token_mask.shape != (num_tokens,) or token_mask.dtype != torch.bool):
+        raise ValueError("token_mask must be a boolean tensor with shape [T]")
+    scores = scores.float()
+    probabilities = scores / scores.sum(dim=-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
+    valid = (
+        torch.ones(num_tokens, device=scores.device, dtype=torch.float32)
+        if token_mask is None
+        else token_mask.to(dtype=torch.float32)
+    )
+    return probabilities, selected_experts.to(torch.long), valid, num_experts, top_k
+
+
+def load_balancing_loss(
+        scores: torch.Tensor,
+        selected_experts: torch.Tensor,
+        token_mask: torch.Tensor | None = None,
+        partition_groups: tuple[Any, ...] = (),
+        *,
+        return_local_partial: bool = False,
+) -> torch.Tensor:
+    """Compute per-layer micro-batch Switch load-balancing loss ``E * sum_i(f_i * P_i)``.
+
+    Args:
+        scores: Nonnegative, unbiased scores for all experts, shaped ``[T, E]``.
+        selected_experts: Expert IDs used for balancing assignment fractions, shaped ``[T, K]``.
+        token_mask: Optional boolean ``[T]`` mask; true tokens contribute.
+        partition_groups: Independent axes partitioning this micro-batch's tokens
+            (for example CP and sequence-partitioned TP). Never include DP groups.
+        return_local_partial: When true, all-reduce only non-differentiable expert
+            counts and return this rank's linear contribution without a
+            differentiable probability all-reduce. Pair with
+            ``aux_loss_auto_scale(..., scale_reduce_groups=partition_groups)`` to
+            avoid per-layer backward collectives.
+
+    Returns:
+        Scalar unweighted load-balancing loss (or local linear share when
+        ``return_local_partial=True``). Empty or fully masked inputs return a
+        differentiable zero.
+    """
+    probabilities, selected_experts, valid, num_experts, top_k = _prepare_aux_inputs(
+        scores, selected_experts, token_mask,
+    )
+    counts = probabilities.new_zeros(num_experts).scatter_add(
+        0, selected_experts.reshape(-1), valid.unsqueeze(-1).expand(-1, top_k).reshape(-1),
+    )
+    probability_sum = (probabilities * valid.unsqueeze(-1)).sum(dim=0)
+    for group in partition_groups:
+        dist.all_reduce(counts, group=group)
+        if not return_local_partial:
+            probability_sum = differentiable_all_reduce(probability_sum, "sum", group)
+    assignments = counts.sum()
+    token_count = (assignments / top_k).clamp_min(1.0)
+    return num_experts * ((counts / assignments.clamp_min(1.0)) * (probability_sum / token_count)).sum()
+
+
 def sequence_load_balancing_loss(
         scores: torch.Tensor,
         selected_experts: torch.Tensor,
@@ -37,6 +105,8 @@ def sequence_load_balancing_loss(
         num_sequences: int,
         token_mask: torch.Tensor | None = None,
         sequence_partition_groups: tuple[Any, ...] = (),
+        *,
+        return_local_partial: bool = False,
 ) -> torch.Tensor:
     """Average ``E * sum_i(fraction_i * mean_probability_i)`` over sequences.
 
@@ -48,42 +118,99 @@ def sequence_load_balancing_loss(
         token_mask: Optional boolean ``[T]`` mask; true tokens contribute.
         sequence_partition_groups: Independent axes partitioning the same
             sequences' tokens. Never include a data-parallel/expert-dispatch
-            group. Probability sums use a differentiable SUM all-reduce;
-            callers must account for replicated losses in gradient reduction.
+            group.
+        return_local_partial: When true, all-reduce only non-differentiable
+            counts and return this rank's linear contribution without a
+            differentiable probability all-reduce. Pair with
+            ``aux_loss_auto_scale(..., scale_reduce_groups=sequence_partition_groups)``.
 
     Returns:
-        Unweighted mean over nonempty sequences. Empty or fully masked inputs
-        return a differentiable zero, including when a local shard is empty.
+        Unweighted mean over nonempty sequences (or local linear share when
+        ``return_local_partial=True``). Empty or fully masked inputs return a
+        differentiable zero, including when a local shard is empty.
     """
-    if scores.ndim != 2 or selected_experts.ndim != 2 or scores.shape[0] != selected_experts.shape[0]:
-        raise ValueError("scores and selected_experts must have shapes [T, E] and [T, K]")
-    num_tokens, num_experts = scores.shape
+    probabilities, selected_experts, valid, num_experts, top_k = _prepare_aux_inputs(
+        scores, selected_experts, token_mask,
+    )
+    num_tokens = scores.shape[0]
     if num_sequences <= 0 or sequence_ids.shape != (num_tokens,) or sequence_ids.dtype != torch.long:
         raise ValueError("sequence_ids must be int64 [T] and num_sequences must be positive")
-    top_k = selected_experts.shape[1]
-    if not 0 < top_k <= num_experts:
-        raise ValueError("top_k must be positive and no greater than num_experts")
-    if token_mask is not None and (token_mask.shape != (num_tokens,) or token_mask.dtype != torch.bool):
-        raise ValueError("token_mask must be a boolean tensor with shape [T]")
-    scores = scores.float()
-    probabilities = scores / scores.sum(dim=-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
-    valid = torch.ones(num_tokens, device=scores.device, dtype=torch.float32)
-    if token_mask is not None:
-        valid = token_mask.to(dtype=torch.float32)
     indices = sequence_ids.unsqueeze(-1) * num_experts + selected_experts
-    counts = scores.new_zeros(num_sequences * num_experts).scatter_add(
+    counts = probabilities.new_zeros(num_sequences * num_experts).scatter_add(
         0, indices.reshape(-1), valid.unsqueeze(-1).expand(-1, top_k).reshape(-1),
     ).view(num_sequences, num_experts)
-    probability_sum = scores.new_zeros((num_sequences, num_experts)).index_add(
+    probability_sum = probabilities.new_zeros((num_sequences, num_experts)).index_add(
         0, sequence_ids, probabilities * valid.unsqueeze(-1),
     )
     for group in sequence_partition_groups:
         dist.all_reduce(counts, group=group)
-        probability_sum = differentiable_all_reduce(probability_sum, "sum", group)
+        if not return_local_partial:
+            probability_sum = differentiable_all_reduce(probability_sum, "sum", group)
     assignments = counts.sum(dim=-1, keepdim=True)
     token_count = (assignments / top_k).clamp_min(1.0)
     losses = num_experts * ((counts / assignments.clamp_min(1.0)) * (probability_sum / token_count)).sum(-1)
     return losses.sum() / (assignments > 0).sum().clamp_min(1)
+
+
+def global_load_balancing_loss(
+        scores: torch.Tensor,
+        avg_tokens_per_expert: torch.Tensor,
+        total_num_tokens: torch.Tensor | int | float,
+        token_mask: torch.Tensor | None = None,
+        partition_groups: tuple[Any, ...] = (),
+        *,
+        return_local_partial: bool = False,
+) -> torch.Tensor:
+    """Compute Qwen3 global-batch load-balancing loss (arXiv:2501.11873).
+
+    Uses expert assignment frequencies averaged across DP/CP/TP and accumulated
+    micro-batches together with router probabilities over the current micro-batch's
+    global token domain: ``E * sum_i(f_i^global * P_i)``.
+
+    Args:
+        scores: Nonnegative, unbiased scores for all experts, shaped ``[T, E]``.
+        avg_tokens_per_expert: Detached global expert counts (or running average
+            across gradient accumulation steps), shaped ``[E]``.
+        total_num_tokens: Global number of valid tokens in the current micro-batch
+            across ``partition_groups``.
+        token_mask: Optional boolean ``[T]`` mask; true tokens contribute.
+        partition_groups: Global batch axes (e.g. DP, CP, TP-SP). Used only when
+            ``return_local_partial=False``.
+        return_local_partial: When true, return this rank's linear contribution
+            without all-reducing probabilities. Pair with
+            ``aux_loss_auto_scale(..., scale_reduce_groups=global_groups)``.
+
+    Returns:
+        Scalar unweighted global load-balancing loss (or local linear share when
+        ``return_local_partial=True``).
+    """
+    if scores.ndim != 2:
+        raise ValueError("scores must have shape [T, E]")
+    num_tokens, num_experts = scores.shape
+    if avg_tokens_per_expert.shape != (num_experts,):
+        raise ValueError("avg_tokens_per_expert must have shape [E] matching scores")
+    if token_mask is not None and (token_mask.shape != (num_tokens,) or token_mask.dtype != torch.bool):
+        raise ValueError("token_mask must be a boolean tensor with shape [T]")
+    scores_fp32 = scores.float()
+    probabilities = scores_fp32 / scores_fp32.sum(dim=-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
+    valid = (
+        torch.ones(num_tokens, device=scores.device, dtype=torch.float32)
+        if token_mask is None
+        else token_mask.to(dtype=torch.float32)
+    )
+    probability_sum = (probabilities * valid.unsqueeze(-1)).sum(dim=0)
+    if not return_local_partial:
+        for group in partition_groups:
+            probability_sum = differentiable_all_reduce(probability_sum, "sum", group)
+    counts = avg_tokens_per_expert.detach().to(device=scores.device, dtype=torch.float32)
+    assignments = counts.sum()
+    fraction = counts / assignments.clamp_min(1.0)
+    token_count = (
+        total_num_tokens.detach().to(device=scores.device, dtype=torch.float32)
+        if isinstance(total_num_tokens, torch.Tensor)
+        else scores_fp32.new_full((), float(total_num_tokens))
+    ).clamp_min(1.0)
+    return num_experts * (fraction * (probability_sum / token_count)).sum()
 
 
 def token_choice_load_balancing_loss(
@@ -143,9 +270,37 @@ class _AuxLossScaleState:
     scale: torch.Tensor | float = 1.0
     active: bool = False
     handles: list[Any] = field(default_factory=list)
+    reduced_scales: dict[tuple[int, ...], torch.Tensor] = field(default_factory=dict)
 
 
 _AUX_LOSS_STATE: ContextVar[_AuxLossScaleState | None] = ContextVar("aux_loss_state", default=None)
+_ACTIVE_AUX_LOSS_STATES: list[_AuxLossScaleState] = []
+_ACTIVE_STATES_LOCK = threading.Lock()
+
+
+def _is_autograd_backward() -> bool:
+    """Return whether the current thread is inside an autograd backward pass."""
+    get_task_id = getattr(torch._C, "_current_graph_task_id", None)  # pylint: disable=protected-access
+    return callable(get_task_id) and get_task_id() >= 0
+
+
+def _current_aux_loss_state() -> _AuxLossScaleState | None:
+    """Resolve the active scale state, including from NPU/CUDA autograd worker threads.
+
+    PyTorch executes ``checkpoint(..., use_reentrant=True)`` recomputation on a
+    device-specific C++ autograd worker thread that does not inherit Python
+    ``ContextVar`` bindings from the main thread. Falling back to the active
+    context stack while inside backward keeps reentrant checkpointing faithful
+    to ``aux_loss_scale_context`` on accelerators.
+    """
+    state = _AUX_LOSS_STATE.get()
+    if state is not None:
+        return state
+    if _is_autograd_backward():
+        with _ACTIVE_STATES_LOCK:
+            if _ACTIVE_AUX_LOSS_STATES:
+                return _ACTIVE_AUX_LOSS_STATES[-1]
+    return None
 
 
 @contextmanager
@@ -161,9 +316,16 @@ def aux_loss_scale_context(scale: torch.Tensor | float = 1.0) -> Iterator[None]:
     """
     state = _AuxLossScaleState(scale=scale)
     token = _AUX_LOSS_STATE.set(state)
+    with _ACTIVE_STATES_LOCK:
+        _ACTIVE_AUX_LOSS_STATES.append(state)
     try:
         yield
     finally:
+        with _ACTIVE_STATES_LOCK:
+            for idx in range(len(_ACTIVE_AUX_LOSS_STATES) - 1, -1, -1):
+                if _ACTIVE_AUX_LOSS_STATES[idx] is state:
+                    _ACTIVE_AUX_LOSS_STATES.pop(idx)
+                    break
         for handle in state.handles:
             handle.remove()
         _AUX_LOSS_STATE.reset(token)
@@ -194,8 +356,33 @@ def bind_aux_loss_scale(loss: torch.Tensor) -> None:
         with SkipDTensorDispatch():
             local_gradient = gradient.to_local() if isinstance(gradient, DTensor) else gradient
             state.scale = local_gradient.detach()
+            state.reduced_scales.clear()
 
     state.handles.append(loss.register_hook(save_scale))
+
+
+def _resolve_backward_scale(
+        scale: torch.Tensor | float,
+        aux_loss: torch.Tensor,
+        scale_state: _AuxLossScaleState | None,
+        scale_reduce_groups: tuple[Any, ...],
+) -> torch.Tensor:
+    """Resolve and optionally sum the scalar backward multiplier across groups."""
+    if isinstance(scale, torch.Tensor):
+        scale_tensor = scale.to(device=aux_loss.device, dtype=aux_loss.dtype)
+    else:
+        scale_tensor = torch.tensor(scale, device=aux_loss.device, dtype=aux_loss.dtype)
+    if not scale_reduce_groups:
+        return scale_tensor
+    cache_key = tuple(id(group) for group in scale_reduce_groups)
+    if scale_state is not None and cache_key in scale_state.reduced_scales:
+        return scale_state.reduced_scales[cache_key].to(device=aux_loss.device, dtype=aux_loss.dtype)
+    reduced = scale_tensor.detach().clone()
+    for group in scale_reduce_groups:
+        dist.all_reduce(reduced, group=group)
+    if scale_state is not None:
+        scale_state.reduced_scales[cache_key] = reduced
+    return reduced
 
 
 class _AuxLossAutoScaler(torch.autograd.Function):
@@ -204,20 +391,28 @@ class _AuxLossAutoScaler(torch.autograd.Function):
     main_loss_backward_scale = torch.tensor(1.0)
 
     @staticmethod
-    def forward(ctx: Any, output: torch.Tensor, aux_loss: torch.Tensor) -> torch.Tensor:
+    def forward(
+            ctx: Any,
+            output: torch.Tensor,
+            aux_loss: torch.Tensor,
+            scale_reduce_groups: tuple[Any, ...] = (),
+    ) -> torch.Tensor:
         """Save the auxiliary loss and return the output unchanged.
 
         Args:
             ctx: Autograd context for the auxiliary loss and scale state.
             output: Forward tensor carrying the injected gradient.
             aux_loss: Scalar objective whose gradient is injected in backward.
+            scale_reduce_groups: Optional groups over which to sum the scalar
+                backward multiplier when ``aux_loss`` is a local linear partial.
         """
         ctx.save_for_backward(aux_loss)
-        ctx.scale_state = _AUX_LOSS_STATE.get()
+        ctx.scale_state = _current_aux_loss_state()
+        ctx.scale_reduce_groups = scale_reduce_groups
         return output
 
     @staticmethod
-    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None]:
         """Pass through the output gradient and inject the auxiliary-loss gradient.
 
         Args:
@@ -225,14 +420,15 @@ class _AuxLossAutoScaler(torch.autograd.Function):
             grad_output: Unchanged gradient returned to the forward tensor.
         """
         (aux_loss,) = ctx.saved_tensors
-        scale = (
+        raw_scale = (
             ctx.scale_state.scale if ctx.scale_state is not None
             else _AuxLossAutoScaler.main_loss_backward_scale
         )
-        if isinstance(scale, torch.Tensor):
-            scale = scale.to(device=aux_loss.device, dtype=aux_loss.dtype)
+        scale = _resolve_backward_scale(
+            raw_scale, aux_loss, ctx.scale_state, ctx.scale_reduce_groups,
+        )
         aux_loss_grad = torch.ones_like(aux_loss) * scale
-        return grad_output, aux_loss_grad
+        return grad_output, aux_loss_grad, None
 
     @staticmethod
     def set_loss_scale(scale: torch.Tensor) -> None:
@@ -244,20 +440,28 @@ class _AuxLossAutoScaler(torch.autograd.Function):
         _AuxLossAutoScaler.main_loss_backward_scale = scale
 
 
-def aux_loss_auto_scale(output: torch.Tensor, aux_loss: torch.Tensor) -> torch.Tensor:
+def aux_loss_auto_scale(
+        output: torch.Tensor,
+        aux_loss: torch.Tensor,
+        *,
+        scale_reduce_groups: tuple[Any, ...] = (),
+) -> torch.Tensor:
     """Attach an auxiliary-loss gradient to an unchanged forward tensor.
 
     Args:
         output: Main forward output.
         aux_loss: Scalar auxiliary loss whose gradient should be injected.
+        scale_reduce_groups: Optional groups over which to sum the scalar
+            backward multiplier (cached once per microstep) when ``aux_loss``
+            is a local linear partial across those groups.
 
     Returns:
         ``output`` unchanged in value, with an autograd edge to ``aux_loss``.
     """
-    state = _AUX_LOSS_STATE.get()
+    state = _current_aux_loss_state()
     if state is not None:
         state.active = True
-    return _AuxLossAutoScaler.apply(output, aux_loss)
+    return _AuxLossAutoScaler.apply(output, aux_loss, scale_reduce_groups)
 
 
 def set_aux_loss_scale(scale: torch.Tensor) -> None:

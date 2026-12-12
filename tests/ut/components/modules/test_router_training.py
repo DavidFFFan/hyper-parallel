@@ -23,7 +23,8 @@ from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 
 from examples.torch.module_family.config import GateConfig
 from hyper_parallel.components.losses.aux_loss import (
-    aux_loss_scale_context, bind_aux_loss_scale, sequence_load_balancing_loss,
+    aux_loss_scale_context, bind_aux_loss_scale, global_load_balancing_loss,
+    load_balancing_loss, sequence_load_balancing_loss,
 )
 from hyper_parallel.components.modules import Gate
 from hyper_parallel.components.modules.moe.router import Gate as CanonicalGate
@@ -447,3 +448,261 @@ class TestRouterTraining(unittest.TestCase):
         for name, bias in biases.items():
             self.assertEqual(getattr(member, name).dtype, torch.float32)
             torch.testing.assert_close(getattr(member, name), bias, rtol=0, atol=0)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_aux_loss_mode_matches_microbatch_switch_reference(self) -> None:
+        """Feature: Micro-batch Switch aux_loss in Gate.
+        Description: Run Gate with moe_router_load_balancing_type='aux_loss' across all scoring functions and masks.
+        Expectation: Loss, hidden grad and weight grad match the explicit micro-batch Switch objective.
+        """
+        for scoring in ("softmax", "sigmoid", "sqrtsoftplus"):
+            with self.subTest(scoring=scoring):
+                config = GateConfig(4, 4, 2, scoring_func=scoring)
+                settings = {"moe_router_load_balancing_type": "aux_loss", "moe_aux_loss_coeff": 0.05}
+                member = Gate(config=config, context={"module_configs": (SimpleNamespace(**settings),)})
+                reference = Gate(config=config)
+                reference.weight.data.copy_(member.weight)
+                hidden = torch.randn(2, 3, 4, requires_grad=True)
+                other = hidden.detach().clone().requires_grad_()
+                mask = torch.tensor([[True, True, False], [True, False, True]])
+                with aux_loss_scale_context():
+                    _, weights, _ = member(hidden, token_mask=mask)
+                    loss = weights.square().sum()
+                    bind_aux_loss_scale(loss)
+                    (loss * 0.5).backward()
+                ref_logits, ref_weights, ref_ids = reference(other)
+                if scoring == "softmax":
+                    scores = ref_logits.softmax(-1)
+                elif scoring == "sigmoid":
+                    scores = ref_logits.sigmoid()
+                else:
+                    scores = torch.nn.functional.softplus(ref_logits).sqrt()  # pylint: disable=not-callable
+                expected_aux = load_balancing_loss(scores, ref_ids, mask.reshape(-1))
+                ((ref_weights.square().sum() + 0.05 * expected_aux) * 0.5).backward()
+                torch.testing.assert_close(member.last_aux_loss, expected_aux.detach(), atol=1e-6, rtol=1e-5)
+                torch.testing.assert_close(hidden.grad, other.grad, atol=1e-6, rtol=1e-5)
+                torch.testing.assert_close(member.weight.grad, reference.weight.grad, atol=1e-6, rtol=1e-5)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_none_load_balancing_type_disables_aux_loss(self) -> None:
+        """Feature: Explicit load_balancing_type='none'.
+        Description: Configure load_balancing_type='none' even with a positive aux_loss_coeff.
+        Expectation: Auxiliary loss stays disabled and adds no gradient.
+        """
+        member = _router(moe_router_load_balancing_type="none", moe_aux_loss_coeff=0.2)
+        reference = _router()
+        reference.weight.data.copy_(member.weight)
+        self.assertFalse(member.aux_loss_enabled)
+        hidden = torch.randn(2, 3, 4, requires_grad=True)
+        other = hidden.detach().clone().requires_grad_()
+        _outputs(member, hidden)[0].square().sum().backward()
+        _outputs(reference, other)[0].square().sum().backward()
+        self.assertIsNone(member.last_aux_loss)
+        torch.testing.assert_close(hidden.grad, other.grad, atol=0, rtol=0)
+        torch.testing.assert_close(member.weight.grad, reference.weight.grad, atol=0, rtol=0)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_global_aux_loss_accumulates_across_microbatches_recompute_and_resets(self) -> None:
+        """Feature: Qwen3 global_aux_loss lifecycle with gradient accumulation and checkpoint replay.
+        Description: Run 3 microbatches under eager and both checkpoint modes, then reset via MoEMonitorCallback.
+        Expectation: ga_steps increments once per microbatch, gradients match exact oracle, and step-end resets state.
+        """
+        for replay in (None, False, True):
+            with self.subTest(replay=replay):
+                torch.manual_seed(77)
+                config = GateConfig(4, 4, 2, scoring_func="softmax")
+                settings = {"moe_router_load_balancing_type": "global_aux_loss", "moe_aux_loss_coeff": 0.04}
+                member = Gate(config=config, context={"module_configs": (SimpleNamespace(**settings),)})
+                reference = Gate(config=config)
+                reference.weight.data.copy_(member.weight)
+                self.assertNotIn("global_tokens_per_expert", member.state_dict())
+                self.assertNotIn("ga_steps", member.state_dict())
+
+                microbatches = [
+                    (torch.randn(2, 3, 4), torch.tensor([[True, True, False], [True, True, True]])),
+                    (torch.randn(2, 3, 4), torch.tensor([[True, False, True], [True, True, True]])),
+                    (torch.randn(2, 3, 4), torch.tensor([[True, True, True], [False, True, True]])),
+                ]
+                running_counts = torch.zeros(4, dtype=torch.int64)
+                for step_idx, (batch_x, mask) in enumerate(microbatches, start=1):
+                    hidden = batch_x.clone().requires_grad_()
+                    other = batch_x.clone().requires_grad_()
+
+                    def forward(states: torch.Tensor, router: torch.nn.Module = member,
+                                token_mask: torch.Tensor = mask) -> torch.Tensor:
+                        """Route one microbatch under optional checkpointing."""
+                        return _outputs(router, states, token_mask=token_mask)[0]
+
+                    with aux_loss_scale_context():
+                        weights = (
+                            forward(hidden) if replay is None
+                            else checkpoint(forward, hidden, use_reentrant=replay)
+                        )
+                        loss = weights.square().sum()
+                        bind_aux_loss_scale(loss)
+                        (loss / len(microbatches)).backward()
+
+                    self.assertEqual(int(member.ga_steps.item()), step_idx)
+                    ref_logits, ref_weights, ref_ids = reference(other)
+                    scores = ref_logits.softmax(-1)
+                    valid_flat = mask.reshape(-1)
+                    running_counts += torch.bincount(
+                        ref_ids[valid_flat].reshape(-1), minlength=4,
+                    ).to(torch.int64)
+                    torch.testing.assert_close(member.global_tokens_per_expert, running_counts)
+                    avg_counts = running_counts.float() / step_idx
+                    expected_aux = global_load_balancing_loss(
+                        scores, avg_counts, int(valid_flat.sum().item()), valid_flat,
+                    )
+                    ((ref_weights.square().sum() + 0.04 * expected_aux) / len(microbatches)).backward()
+                    torch.testing.assert_close(member.last_aux_loss, expected_aux.detach(), atol=1e-6, rtol=1e-5)
+                    torch.testing.assert_close(hidden.grad, other.grad, atol=1e-6, rtol=1e-5)
+
+                torch.testing.assert_close(member.weight.grad, reference.weight.grad, atol=1e-6, rtol=1e-5)
+                member.to(dtype=torch.bfloat16)
+                self.assertEqual(member.global_tokens_per_expert.dtype, torch.int64)
+                self.assertEqual(member.ga_steps.dtype, torch.int64)
+                MoEMonitorCallback(member).on_step_end()
+                self.assertEqual(int(member.ga_steps.item()), 0)
+                self.assertEqual(member.global_tokens_per_expert.count_nonzero(), 0)
+
+        with torch.device("meta"):
+            meta_member = _router(moe_router_load_balancing_type="global_aux_loss", moe_aux_loss_coeff=0.01)
+        meta_member.to_empty(device="cpu")
+        meta_member.reset_parameters()
+        meta_member.global_tokens_per_expert.fill_(9)
+        meta_member.ga_steps.fill_(3)
+        rebuild_materialized_state(meta_member, MaterializationContext("checkpoint_load", torch.device("cpu")))
+        self.assertEqual(int(meta_member.ga_steps.item()), 0)
+        self.assertEqual(meta_member.global_tokens_per_expert.count_nonzero(), 0)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_independent_enable_expert_bias_and_frozen_mode(self) -> None:
+        """Feature: Independent moe_router_enable_expert_bias and frozen bias mode.
+        Description: Enable bias with rate=0, disable bias with rate>0, and freeze an active router.
+        Expectation: Creation, routing selection, and update freezing follow explicit flags cleanly.
+        """
+        enabled_zero_rate = _router(moe_router_enable_expert_bias=True, moe_router_bias_update_rate=0.0)
+        self.assertTrue(enabled_zero_rate.enable_expert_bias)
+        self.assertIsNotNone(getattr(enabled_zero_rate, "bias", None))
+        with torch.no_grad():
+            enabled_zero_rate.bias.copy_(torch.tensor([0., 10., 0., 0.]))
+        weights, ids = _outputs(enabled_zero_rate, torch.randn(2, 3, 4, requires_grad=True))
+        torch.testing.assert_close(ids, torch.ones_like(ids))
+        weights.sum().backward()
+        before = enabled_zero_rate.bias.clone()
+        MoEMonitorCallback(enabled_zero_rate).on_step_end()
+        torch.testing.assert_close(enabled_zero_rate.bias, before, atol=0, rtol=0)
+        self.assertEqual(enabled_zero_rate.tokens_per_expert.count_nonzero(), 0)
+
+        explicit_disabled = _router(moe_router_enable_expert_bias=False, moe_router_bias_update_rate=0.01)
+        self.assertFalse(explicit_disabled.enable_expert_bias)
+        self.assertIsNone(getattr(explicit_disabled, "bias", None))
+
+        frozen = _router(moe_router_enable_expert_bias=True, moe_router_bias_update_rate=0.05)
+        frozen.frozen_expert_bias = True
+        with torch.no_grad():
+            frozen.bias.copy_(torch.tensor([0.1, -0.1, 0.2, -0.2]))
+        frozen_before = frozen.bias.clone()
+        _outputs(frozen, torch.randn(2, 3, 4, requires_grad=True))[0].sum().backward()
+        self.assertEqual(frozen.tokens_per_expert.count_nonzero(), 0)
+        MoEMonitorCallback(frozen).on_step_end()
+        torch.testing.assert_close(frozen.bias, frozen_before, atol=0, rtol=0)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_deepseek_v3_grouped_routing_with_loss_free_and_seq_aux(self) -> None:
+        """Feature: DeepSeek-V3 grouped routing combined with loss-free and seq_aux_loss.
+        Description: Configure 8 experts, 4 groups, top-2 groups, sigmoid scoring, correction bias and seq_aux_loss.
+        Expectation: Dispatch follows grouped biased top-k, aux loss uses unbiased top-k, and bias counts dispatch.
+        """
+        config = SimpleNamespace(
+            hidden_size=4, num_experts=8, top_k=2, scoring_func="sigmoid",
+            routed_scaling_factor=2.5, normalize_topk=True, sorted_indices=False,
+            initializer_range=0.02, moe_router_num_groups=4, moe_router_group_topk=2,
+            moe_router_load_balancing_type="seq_aux_loss", moe_aux_loss_coeff=0.02,
+            moe_router_enable_expert_bias=True, moe_router_bias_update_rate=0.005,
+        )
+        member = Gate(config=config)
+        with torch.no_grad():
+            member.bias.copy_(torch.tensor([0.5, 0.4, -0.5, -0.4, 0.3, 0.2, -0.3, -0.2]))
+        hidden = torch.randn(2, 3, 4, requires_grad=True)
+        other = hidden.detach().clone().requires_grad_()
+        logits, weights, indices = member(hidden)
+
+        ref_logits = other.reshape(-1, 4).float() @ member.weight.detach().float().T
+        ref_scores = ref_logits.sigmoid()
+        selection = ref_scores + member.bias.float()
+        group_scores = selection.view(-1, 4, 2).topk(2, dim=-1).values.sum(dim=-1)
+        top_groups = group_scores.topk(2, dim=-1, sorted=False).indices
+        group_mask = torch.zeros_like(group_scores).scatter_(1, top_groups, 1)
+        score_mask = group_mask.unsqueeze(-1).expand(-1, 4, 2).reshape(-1, 8)
+        expected_ids = selection.masked_fill(~score_mask.bool(), float("-inf")).topk(2, dim=-1, sorted=False).indices
+        expected_weights = ref_scores.gather(1, expected_ids)
+        expected_weights = expected_weights / (expected_weights.sum(dim=-1, keepdim=True) + 1e-20) * 2.5
+        torch.testing.assert_close(indices.sort(-1).values, expected_ids.sort(-1).values)
+        torch.testing.assert_close(
+            weights.gather(1, indices.argsort(-1)),
+            expected_weights.gather(1, expected_ids.argsort(-1)),
+        )
+        unbiased_ids = ref_scores.topk(2, dim=-1, sorted=False).indices
+        seq_ids = torch.tensor([0, 0, 0, 1, 1, 1])
+        expected_aux = sequence_load_balancing_loss(ref_scores, unbiased_ids, seq_ids, 2)
+        torch.testing.assert_close(member.last_aux_loss, expected_aux.detach(), atol=1e-6, rtol=1e-5)
+        (weights.sum() * 0).backward()
+        (0.02 * expected_aux).backward()
+        torch.testing.assert_close(hidden.grad, other.grad, atol=1e-6, rtol=1e-5)
+        expected_counts = torch.bincount(indices.reshape(-1), minlength=8)
+        torch.testing.assert_close(member.tokens_per_expert, expected_counts)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_invalid_load_balancing_and_group_config(self) -> None:
+        """Feature: Configuration boundary validation for new balancing options.
+        Description: Reject unknown load balancing types, non-bool bias switches and invalid expert groups.
+        Expectation: Each invalid configuration raises ValueError.
+        """
+        for bad in (
+            {"moe_router_load_balancing_type": "unknown"},
+            {"moe_router_load_balancing_type": 123},
+            {"moe_router_enable_expert_bias": "true"},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                _router(**bad)
+        for num_groups, group_topk in ((3, 1), (4, 5), (4, 2)):
+            with self.subTest(num_groups=num_groups, group_topk=group_topk), self.assertRaises(ValueError):
+                Gate(config=SimpleNamespace(
+                    hidden_size=4, num_experts=4, top_k=2, scoring_func="sigmoid",
+                    routed_scaling_factor=1.0, initializer_range=0.02,
+                    moe_router_num_groups=num_groups, moe_router_group_topk=group_topk,
+                ))
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_global_aux_loss_recompute_without_context_and_multi_mb_same_context(self) -> None:
+        """Feature: Global auxiliary loss checkpoint replay and multi-microbatch isolation.
+        Description: Run non-reentrant checkpointing without aux_loss_scale_context and run
+            two microbatches inside one shared aux_loss_scale_context.
+        Expectation: Replay never double-counts ga_steps, while two distinct forwards accumulate to 2.
+        """
+        member = _router(
+            moe_router_load_balancing_type="global_aux_loss",
+            moe_aux_loss_coeff=0.05,
+            scoring_func="softmax",
+        )
+        hidden0 = torch.randn(2, 3, 4, requires_grad=True)
+        hidden1 = torch.randn(2, 3, 4, requires_grad=True)
+
+        def _fwd(x: torch.Tensor) -> torch.Tensor:
+            _, w, _ = member(x)
+            return w
+
+        w0 = checkpoint(_fwd, hidden0, use_reentrant=False)
+        (w0.sum() * 0).backward()
+        self.assertEqual(int(member.ga_steps.item()), 1)
+        member.reset_global_aux_loss_tracker()
+
+        with aux_loss_scale_context():
+            w_a = _fwd(hidden0.detach().requires_grad_(True))
+            w_b = _fwd(hidden1)
+            loss = (w_a.sum() + w_b.sum()) * 0
+            bind_aux_loss_scale(loss)
+            loss.backward()
+        self.assertEqual(int(member.ga_steps.item()), 2)

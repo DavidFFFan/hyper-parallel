@@ -875,10 +875,13 @@ class BaseTrainer(Stateful, ABC):
     def _init_callbacks(self):
         """Initialize callbacks."""
         dp_cp_mesh = self.mesh.dp_cp_mesh
+        tp_partitioned = self.mesh.sequence_parallel or self.mesh.ep_size > 1
+        mesh_names = tuple(self.device_mesh.mesh_dim_names or ()) if self.device_mesh is not None else ()
+        tp_group = self.device_mesh["tp"].get_group() if tp_partitioned and "tp" in mesh_names else None
         self.moe_monitor = MoEMonitorCallback(
             self.model,
             dp_group=dp_cp_mesh.get_group() if dp_cp_mesh is not None else None,
-            tp_group=self.device_mesh["tp"].get_group() if self.mesh.sequence_parallel else None,
+            tp_group=tp_group,
         )
         self.state = TrainerState()
         adapter = resolve_model_adapter(self.model)

@@ -20,7 +20,7 @@ import torch
 from torch import nn
 
 from hyper_parallel.core.activation_memory.wrapper import ActivationWrapper
-from hyper_parallel.components.modules.moe.moe_utils import sync_and_update_expert_bias
+from hyper_parallel.components.modules.moe.moe_utils import sync_and_update_expert_biases
 
 
 class MoEMonitorCallback:
@@ -108,27 +108,40 @@ class MoEMonitorCallback:
             if not isinstance(module, ActivationWrapper) and getattr(module, "last_aux_loss", None) is not None
         ]
 
-    def on_step_end(self) -> None:
-        """Update expert bias for all MoE layers in the model.
+    def reset_global_aux_loss_trackers(self) -> None:
+        """Reset step-level global_aux_loss accumulators for all MoE routers."""
+        for module in self.model.modules():
+            if isinstance(module, ActivationWrapper):
+                continue
+            reset = getattr(module, "reset_global_aux_loss_tracker", None)
+            if callable(reset):
+                reset()
 
-        Iterates over router modules with
-        ``enable_expert_bias=True`` and calls
-        :func:`sync_and_update_expert_bias` for each one.
+    def on_step_end(self) -> None:
+        """Update expert bias and reset global aux-loss trackers for all MoE layers.
+
+        Coalesces ``tokens_per_expert`` all-reduces across compatible routers
+        with ``enable_expert_bias=True`` and unconditionally resets
+        ``global_aux_loss`` step accumulators on every optimizer step.
 
         Auxiliary loss is read separately through ``last_mean_aux_loss`` so
         bias updates do not synchronize device scalars for logging each step.
         """
-        for moe in self.model.modules():
-            if isinstance(moe, ActivationWrapper) or not getattr(moe, "enable_expert_bias", False):
-                continue
-            sync_and_update_expert_bias(
-                moe,
+        moes = [
+            module
+            for module in self.model.modules()
+            if not isinstance(module, ActivationWrapper) and getattr(module, "enable_expert_bias", False)
+        ]
+        if moes:
+            sync_and_update_expert_biases(
+                moes,
                 lr=self.lr,
                 tp_group=self.tp_group,
                 cp_group=self.cp_group,
                 dp_group=self.dp_group,
                 num_recomputations=self.num_recomputations,
             )
+        self.reset_global_aux_loss_trackers()
 
     def register(self, optimizer: Any) -> None:
         """Register an optimizer post-hook to auto-trigger :meth:`on_step_end`.

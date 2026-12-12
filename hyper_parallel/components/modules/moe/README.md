@@ -14,13 +14,13 @@
 
 ## 职责与文件位置
 
-| 内容 | 实现位置 | 职责 |
+| 职责 | 实现位置 | 职责 |
 | --- | --- | --- |
-| Gate | [moe/router.py](router.py) | logits、learned TopK、fix-router；返回 logits/weights/实际 IDs |
-| 训练状态 | [GateModule](router.py) | 可选 aux-loss、选择 bias、mask/sequence metadata、并行资源绑定 |
-| sequence aux-loss | [losses/aux_loss.py](../../losses/aux_loss.py) | 不依赖具体模型的 sequence balancing 公式 |
-| 负载与更新 | [moe_utils.py](moe_utils.py) | backward 计数、跨组同步、step bias 更新 |
-| step 调度 | [MoEMonitorCallback](../../../trainer/callbacks/moe_monitor_callback.py) | 遍历模型并在 optimizer step 后更新 |
+| Gate | [moe/router.py](router.py) | logits、learned/grouped TopK、fix-router；返回 logits/weights/实际 IDs |
+| 训练状态 | [GateModule](router.py) | `aux_loss` / `seq_aux_loss` / `global_aux_loss`、选择 bias、mask/sequence metadata、并行资源绑定 |
+| 负载均衡公式 | [losses/aux_loss.py](../../losses/aux_loss.py) | `load_balancing_loss`、`sequence_load_balancing_loss`、`global_load_balancing_loss` |
+| 负载与更新 | [moe_utils.py](moe_utils.py) | backward 计数、跨层合并同步、step bias 更新 |
+| step 调度 | [MoEMonitorCallback](../../../trainer/callbacks/moe_monitor_callback.py) | 遍历模型并在 optimizer step 后合并更新 bias 及重置 `global_aux_loss` 累积器 |
 | 共享专家 | [shared_expert.py](shared_expert.py)、[shared_expert_overlap.py](shared_expert_overlap.py) | 共享计算与普通 EP dispatch 的组合 |
 
 旧 `modules/gate.py`、`router.py`、`shared_expert.py`、`moe_utils.py` 已删除。
@@ -40,11 +40,15 @@ V4.1 的 adapter 继续传递模态 mask；替换后的公共 Gate 管理双行�
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
 | `moe_router_force_load_balancing` | `False` | 保留 learned weights，替换实际派发 IDs |
-| `moe_aux_loss_coeff` | `0.0` | sequence aux-loss 系数；0 关闭 |
-| `moe_router_bias_update_rate` | `0.0` | aux-loss-free step 更新幅度；0 关闭 |
+| `moe_router_load_balancing_type` | `"seq_aux_loss"` | 负载均衡类型：`"none"`、`"aux_loss"`、`"seq_aux_loss"`、`"global_aux_loss"` |
+| `moe_aux_loss_coeff` | `0.0` | 辅助负载均衡损失系数；0 关闭 |
+| `moe_router_enable_expert_bias` | `moe_router_bias_update_rate > 0` | 独立开启/关闭 aux-loss-free 专家偏置（支持 `enable=True, rate=0` 冻结偏置） |
+| `moe_router_bias_update_rate` | `0.0` | aux-loss-free step 更新幅度；0 不更新 |
+| `moe_router_num_groups` / `moe_router_group_topk` | `1` / `1` | DeepSeek-V3 分组路由配置（`num_groups > group_topk` 时启用 top-2 分组掩码） |
 
 这些是 Megatron 的 Python 配置字段；对应 CLI 参数分别为 `--moe-router-force-load-balancing`、
-`--moe-aux-loss-coeff`、`--moe-router-bias-update-rate`。本仓 YAML 使用下划线字段。
+`--moe-router-load-balancing-type`、`--moe-aux-loss-coeff`、`--moe-router-enable-expert-bias`、
+`--moe-router-bias-update-rate`。本仓 YAML 使用下划线字段。
 本次仅对齐参数名称，强制均衡沿用现有确定性目的模式，不改为随机 logits。
 
 新配置统一使用以上名称；历史短名称和 `router_*` 字段作为读取兼容，
@@ -83,15 +87,16 @@ aux-loss-free 的负载计数始终使用真正送给专家的 IDs，包括选�
 例如 `E=8,P=4` 为 `0,2,4,6,1,3,5,7`。要求 `P` 整除 `E`。
 绑定时 `P` 从现有 EP mesh 取得，包含 TP-extend-EP；未绑定的单卡组件按 `P=1`。
 
-### aux-loss
+### aux-loss（`aux_loss` / `seq_aux_loss` / `global_aux_loss`）
 
-复用 sequence balancing 公式，每个 logical sequence 计算：
-`E * sum(辅助损失所选 IDs 的 assignment 比例 * 无偏归一化 score 的均值)`，再对非空样本平均。
-`token_mask` 排除 padding。普通 `[B,S,H]` 输入按 B 区分样本；
-packed/跨 rank 分片输入可传 `sequence_ids` 与 `num_sequences` 明确样本边界。
+支持三种可微辅助负载均衡损失（配合 `moe_router_load_balancing_type` 与 `moe_aux_loss_coeff`）：
+- `aux_loss`（`load_balancing_loss`）：单层 micro-batch 级 Switch 公式 $E \sum_i f_i P_i$（跨 CP/TP-SP 统计）。
+- `seq_aux_loss`（`sequence_load_balancing_loss`）：DeepSeek-V3/V4 序列级公式，每个 logical sequence 独立计算后再对非空样本平均，支持 `token_mask` 与 packed `sequence_ids` / `num_sequences`。
+- `global_aux_loss`（`global_load_balancing_loss`）：Qwen3 全局 batch 均衡损失，跨 `DP×CP×TP` 归约并在梯度累积微批间累积 `global_tokens_per_expert` / `ga_steps`；每个逻辑 step 末由 `MoEMonitorCallback.on_step_end()` / `reset_global_aux_loss_tracker()` 清零。
 
-通过已有 `aux_loss_auto_scale(weights, coeff * loss)` 注入辅助梯度，forward weights 数值不变。
-`last_aux_loss` 为 detach 后的原始指标，**不要再次加进 task loss**。
+分布式场景采用 Megatron 线性拆分（仅前向归约非可微计数，反向通过 `aux_loss_scale_context` 缓存标量乘子归约，零每层反向集合通信）；`global_aux_loss` 在 `aux_loss_scale_context` 中缓存微批统计快照以保证非重入 activation checkpoint 重放不重复累积。
+通过 `aux_loss_auto_scale(weights, coeff * loss, scale_reduce_groups=...)` 注入辅助梯度，forward weights 数值不变。
+`last_aux_loss` 为 detach 后的全局原始指标，**不要再次加进 task loss**。
 Trainer 原有 `aux_loss_scale_context` / `bind_aux_loss_scale` 继续负责梯度累积和 loss scaling。
 
 ### aux-loss-free
@@ -132,8 +137,9 @@ family 的布局提供者只声明所有权；公共 binder 自动调用 `GateMo
 
 | 内容 | 汇总范围 |
 | --- | --- |
-| sequence aux-loss | CP，以及实际切分 token 的 TP；不混合不同 DP 样本 |
-| step 负载计数 | DP、CP，以及实际切分 token 的 TP |
+| `aux_loss` / `seq_aux_loss` | CP，以及实际切分 token 的 TP；不混合不同 DP 样本 |
+| `global_aux_loss` | DP、CP，以及实际切分 token 的 TP，并在梯度累积微批间累积、step 末清零 |
+| `loss-free` step 负载计数 | DP、CP，以及实际切分 token 的 TP（`MoEMonitorCallback` 按形状跨层 `stack` 合并为单次 all-reduce） |
 | EP payload | 不再作为一个额外统计轴，避免与 DP/TP 重叠计数 |
 
 SP 或 TP-extend-EP 使用 TP token 切片；传入完整 token metadata 时按相同 TP rank 对齐。
